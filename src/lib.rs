@@ -23,12 +23,16 @@
 //! let result = show_dialog(&config, 1000, 1000, &env);
 //! ```
 
+#[cfg(not(coverage))]
 mod ui;
 
 use serde::{Deserialize, Serialize};
+#[cfg(not(coverage))]
 use std::collections::HashMap;
+#[cfg(not(coverage))]
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
+#[cfg(not(coverage))]
 use std::process::Command;
 
 /// Result of showing a confirmation dialog
@@ -151,6 +155,7 @@ pub const WAYLAND_ENV_VARS: &[&str] = &[
 ///
 /// # Returns
 /// DialogResult indicating user's choice or error
+#[cfg(not(coverage))]
 pub fn show_dialog(
     config: &DialogConfig,
     uid: u32,
@@ -196,6 +201,7 @@ pub fn show_dialog(
 ///
 /// This function takes over the process and displays the session-lock dialog.
 /// It exits with code 0 (confirmed), 1 (denied), 2 (timeout), or 3 (error).
+#[cfg(not(coverage))]
 pub fn run_dialog(config: DialogConfig) -> ! {
     let exit_code = ui::run(config);
     std::process::exit(exit_code);
@@ -215,6 +221,7 @@ pub fn run_dialog(config: DialogConfig) -> ! {
 ///
 /// # Note
 /// This works even when running as root, as long as the Wayland env vars are correct.
+#[cfg(not(coverage))]
 pub fn show_dialog_inline(
     config: DialogConfig,
     env: &std::collections::HashMap<String, String>,
@@ -250,6 +257,7 @@ pub fn show_dialog_inline(
 ///
 /// # Returns
 /// JoinHandle that resolves to DialogResult
+#[cfg(not(coverage))]
 pub fn show_dialog_async(
     config: DialogConfig,
     env: std::collections::HashMap<String, String>,
@@ -259,12 +267,32 @@ pub fn show_dialog_async(
 
 // Simple base64 encoding (no external dependency)
 fn base64_encode(data: &[u8]) -> String {
-    use std::io::Write;
-    let mut buf = Vec::new();
-    let mut encoder = Base64Encoder::new(&mut buf);
-    encoder.write_all(data).unwrap();
-    drop(encoder);
-    String::from_utf8(buf).unwrap()
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    let mut encoded = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let first = chunk[0];
+        let second = chunk.get(1).copied().unwrap_or(0);
+        let third = chunk.get(2).copied().unwrap_or(0);
+
+        let combined = ((first as u32) << 16) | ((second as u32) << 8) | third as u32;
+        encoded.push(ALPHABET[((combined >> 18) & 0x3F) as usize] as char);
+        encoded.push(ALPHABET[((combined >> 12) & 0x3F) as usize] as char);
+
+        if chunk.len() > 1 {
+            encoded.push(ALPHABET[((combined >> 6) & 0x3F) as usize] as char);
+        } else {
+            encoded.push('=');
+        }
+
+        if chunk.len() > 2 {
+            encoded.push(ALPHABET[(combined & 0x3F) as usize] as char);
+        } else {
+            encoded.push('=');
+        }
+    }
+
+    encoded
 }
 
 /// Decode base64 string to bytes
@@ -306,58 +334,129 @@ pub fn base64_decode(s: &str) -> Result<Vec<u8>, &'static str> {
     Ok(result)
 }
 
-struct Base64Encoder<'a> {
-    buf: &'a mut Vec<u8>,
-    pending: u32,
-    pending_bits: u8,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-impl<'a> Base64Encoder<'a> {
-    fn new(buf: &'a mut Vec<u8>) -> Self {
-        Self {
-            buf,
-            pending: 0,
-            pending_bits: 0,
+    fn privilege_config(command: &str) -> DialogConfig {
+        DialogConfig {
+            kind: DialogKind::PrivilegeEscalation {
+                command: command.to_string(),
+            },
+            timeout_secs: Some(30),
         }
     }
 
-    fn flush_pending(&mut self) {
-        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        while self.pending_bits >= 6 {
-            self.pending_bits -= 6;
-            let idx = ((self.pending >> self.pending_bits) & 0x3F) as usize;
-            self.buf.push(ALPHABET[idx]);
+    fn network_config() -> DialogConfig {
+        DialogConfig {
+            kind: DialogKind::NetworkConnection {
+                process: "firefox".to_string(),
+                process_path: "/usr/lib/firefox/firefox".into(),
+                destination: "api.example.com".to_string(),
+                port: 443,
+                protocol: "TCP".to_string(),
+            },
+            timeout_secs: None,
         }
     }
-}
 
-impl std::io::Write for Base64Encoder<'_> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        for &byte in buf {
-            self.pending = (self.pending << 8) | byte as u32;
-            self.pending_bits += 8;
-            self.flush_pending();
+    #[test]
+    fn dialog_result_round_trips_through_msgpack() {
+        for result in [
+            DialogResult::Confirmed,
+            DialogResult::Denied,
+            DialogResult::Timeout,
+            DialogResult::Error,
+        ] {
+            let bytes = rmp_serde::to_vec(&result).unwrap();
+            let decoded: DialogResult = rmp_serde::from_slice(&bytes).unwrap();
+            assert_eq!(decoded, result);
         }
-        Ok(buf.len())
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
+    #[test]
+    fn privilege_config_text_is_derived_from_kind() {
+        let config = privilege_config("/usr/bin/pacman -Syu");
 
-impl Drop for Base64Encoder<'_> {
-    fn drop(&mut self) {
-        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        if self.pending_bits > 0 {
-            let shift = 6 - self.pending_bits;
-            let idx = ((self.pending << shift) & 0x3F) as usize;
-            self.buf.push(ALPHABET[idx]);
-            // Padding
-            let padding = (3 - (self.pending_bits / 8) % 3) % 3;
-            for _ in 0..padding {
-                self.buf.push(b'=');
-            }
-        }
+        assert_eq!(config.title(), "Authorization Required");
+        assert_eq!(config.subtitle(), "An application wants to run as root:");
+        assert_eq!(config.detail(), "/usr/bin/pacman -Syu");
+    }
+
+    #[test]
+    fn network_config_text_is_derived_from_kind() {
+        let config = network_config();
+
+        assert_eq!(config.title(), "Network Connection Request");
+        assert_eq!(config.subtitle(), "An application wants to connect to:");
+        assert_eq!(
+            config.detail(),
+            "firefox \u{2192} api.example.com:443 (TCP)"
+        );
+    }
+
+    #[test]
+    fn generic_config_text_is_derived_from_kind() {
+        let config = DialogConfig {
+            kind: DialogKind::Generic {
+                title: "Confirm action".to_string(),
+                message: "Allow this operation?".to_string(),
+                detail: "operation-id=123".to_string(),
+            },
+            timeout_secs: None,
+        };
+
+        assert_eq!(config.title(), "Confirm action");
+        assert_eq!(config.subtitle(), "Allow this operation?");
+        assert_eq!(config.detail(), "operation-id=123");
+    }
+
+    #[test]
+    fn config_round_trips_through_msgpack() {
+        let original = network_config();
+        let decoded = DialogConfig::from_bytes(&original.to_bytes()).unwrap();
+
+        assert_eq!(decoded.title(), original.title());
+        assert_eq!(decoded.subtitle(), original.subtitle());
+        assert_eq!(decoded.detail(), original.detail());
+        assert_eq!(decoded.timeout_secs, original.timeout_secs);
+    }
+
+    #[test]
+    fn config_bytes_round_trip_through_base64() {
+        let config = privilege_config("echo hi");
+        let encoded = base64_encode(&config.to_bytes());
+        let decoded = DialogConfig::from_bytes(&base64_decode(&encoded).unwrap()).unwrap();
+
+        assert_eq!(decoded.title(), config.title());
+        assert_eq!(decoded.detail(), config.detail());
+        assert_eq!(decoded.timeout_secs, config.timeout_secs);
+    }
+
+    #[test]
+    fn base64_encode_matches_standard_padding_cases() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"hello world"), "aGVsbG8gd29ybGQ=");
+    }
+
+    #[test]
+    fn base64_decode_matches_standard_padding_cases() {
+        assert_eq!(base64_decode("").unwrap(), b"");
+        assert_eq!(base64_decode("Zg==").unwrap(), b"f");
+        assert_eq!(base64_decode("Zm8=").unwrap(), b"fo");
+        assert_eq!(base64_decode("Zm9v").unwrap(), b"foo");
+        assert_eq!(base64_decode("aGVsbG8gd29ybGQ=").unwrap(), b"hello world");
+    }
+
+    #[test]
+    fn base64_decode_rejects_invalid_input() {
+        assert_eq!(base64_decode("abc").unwrap_err(), "invalid base64 length");
+        assert_eq!(
+            base64_decode("Zm?=").unwrap_err(),
+            "invalid base64 character"
+        );
     }
 }

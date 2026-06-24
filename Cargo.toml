@@ -9,6 +9,9 @@ repository = "https://github.com/Osso/session-dialog"
 keywords = ["wayland", "session-lock", "dialog", "iced"]
 categories = ["gui"]
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(coverage)"] }
+
 [dependencies]
 iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "tokio", "wayland"] }
 iced_sessionlock = { git = "https://github.com/Osso/exwlshelleventloop", default-features = false, features = ["tiny-skia", "wgpu", "fira-sans"] }
@@ -19,10 +22,12 @@ thiserror = "2"
 [[bin]]
 name = "session-dialog"
 path = "src/bin/dialog.rs"
+test = false
 
 [[bin]]
 name = "test-inline"
 path = "src/bin/test_inline.rs"
+test = false
 
 [lib]
 name = "session_dialog"
