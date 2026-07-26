@@ -54,10 +54,10 @@ pub enum DialogResult {
     Denied,
     /// Dialog timed out
     Timeout,
-    /// Dialog was cancelled by its caller
-    Cancelled,
     /// Error showing dialog
     Error,
+    /// Dialog was cancelled by its caller
+    Cancelled,
 }
 
 /// Type of confirmation dialog to show
@@ -453,8 +453,8 @@ mod tests {
             DialogResult::Confirmed,
             DialogResult::Denied,
             DialogResult::Timeout,
-            DialogResult::Cancelled,
             DialogResult::Error,
+            DialogResult::Cancelled,
         ] {
             let bytes = rmp_serde::to_vec(&result).unwrap();
             let decoded: DialogResult = rmp_serde::from_slice(&bytes).unwrap();
