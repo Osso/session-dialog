@@ -161,6 +161,17 @@ pub struct DialogProcess {
 }
 
 #[cfg(not(coverage))]
+impl Drop for DialogProcess {
+    fn drop(&mut self) {
+        let is_running = matches!(self.child.try_wait(), Ok(None));
+        if is_running {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+#[cfg(not(coverage))]
 impl DialogProcess {
     fn new(child: Child) -> Self {
         Self { child }
@@ -443,6 +454,23 @@ mod tests {
             },
             timeout_secs: None,
         }
+    }
+
+    #[test]
+    fn dropping_dialog_process_kills_and_reaps_child() {
+        let child = Command::new("/usr/bin/sleep").arg("30").spawn().unwrap();
+        let pid = child.id();
+
+        drop(DialogProcess::new(child));
+
+        let process_path = PathBuf::from(format!("/proc/{pid}"));
+        let process_survived = process_path.exists();
+        if process_survived {
+            let _ = Command::new("/usr/bin/kill")
+                .args(["-KILL", &pid.to_string()])
+                .status();
+        }
+        assert!(!process_survived, "dialog child {pid} survived handle drop");
     }
 
     #[test]
