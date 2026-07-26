@@ -33,7 +33,17 @@ use std::collections::HashMap;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 #[cfg(not(coverage))]
-use std::process::Command;
+use std::process::{Child, Command, ExitStatus};
+#[cfg(not(coverage))]
+use std::sync::OnceLock;
+#[cfg(not(coverage))]
+use std::time::Instant;
+
+/// Environment variable carrying the caller's request correlation identifier.
+pub const REQUEST_ID_ENV: &str = "SESSION_DIALOG_REQUEST_ID";
+
+#[cfg(not(coverage))]
+static STAGE_START: OnceLock<Instant> = OnceLock::new();
 
 /// Result of showing a confirmation dialog
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +54,8 @@ pub enum DialogResult {
     Denied,
     /// Dialog timed out
     Timeout,
+    /// Dialog was cancelled by its caller
+    Cancelled,
     /// Error showing dialog
     Error,
 }
@@ -142,6 +154,101 @@ pub const WAYLAND_ENV_VARS: &[&str] = &[
     "DBUS_SESSION_BUS_ADDRESS",
 ];
 
+/// Running child-process dialog that can be waited on or cancelled.
+#[cfg(not(coverage))]
+pub struct DialogProcess {
+    child: Child,
+}
+
+#[cfg(not(coverage))]
+impl DialogProcess {
+    fn new(child: Child) -> Self {
+        Self { child }
+    }
+
+    /// Wait for the dialog process and map its exit status.
+    pub fn wait(&mut self) -> DialogResult {
+        self.child
+            .wait()
+            .map(exit_status_to_result)
+            .unwrap_or(DialogResult::Error)
+    }
+
+    /// Kill and reap the dialog process.
+    pub fn cancel(&mut self) -> DialogResult {
+        if self.child.kill().is_err() {
+            return DialogResult::Error;
+        }
+
+        match self.child.wait() {
+            Ok(_) => DialogResult::Cancelled,
+            Err(_) => DialogResult::Error,
+        }
+    }
+}
+
+#[cfg(not(coverage))]
+fn exit_status_to_result(status: ExitStatus) -> DialogResult {
+    match status.code() {
+        Some(0) => DialogResult::Confirmed,
+        Some(1) => DialogResult::Denied,
+        Some(2) => DialogResult::Timeout,
+        _ => DialogResult::Error,
+    }
+}
+
+/// Initialize the monotonic clock used by stage logs.
+#[cfg(not(coverage))]
+pub fn initialize_stage_logging() {
+    STAGE_START.get_or_init(Instant::now);
+}
+
+/// Emit a request-correlated stage with monotonic elapsed milliseconds.
+#[cfg(not(coverage))]
+pub fn log_stage(stage: &str) {
+    let elapsed_ms = STAGE_START.get_or_init(Instant::now).elapsed().as_millis();
+    let request_id = std::env::var(REQUEST_ID_ENV).unwrap_or_else(|_| "none".to_string());
+    eprintln!(
+        "session-dialog request_id={} elapsed_ms={} stage={}",
+        request_id, elapsed_ms, stage
+    );
+}
+
+/// Spawn a cancellable session-dialog child process.
+#[cfg(not(coverage))]
+pub fn spawn_dialog(
+    config: &DialogConfig,
+    uid: u32,
+    gid: u32,
+    env: &HashMap<String, String>,
+    request_id: Option<&str>,
+) -> Result<DialogProcess, std::io::Error> {
+    let dialog_bin = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(|dir| dir.join("session-dialog")))
+        .filter(|path| path.exists())
+        .unwrap_or_else(|| PathBuf::from("/usr/bin/session-dialog"));
+
+    let config_b64 = base64_encode(&config.to_bytes());
+    let mut command = Command::new(dialog_bin);
+    command
+        .arg("--config")
+        .arg(config_b64)
+        .uid(uid)
+        .gid(gid)
+        .envs(
+            WAYLAND_ENV_VARS
+                .iter()
+                .filter_map(|&key| env.get(key).map(|value| (key, value))),
+        );
+
+    if let Some(request_id) = request_id {
+        command.env(REQUEST_ID_ENV, request_id);
+    }
+
+    command.spawn().map(DialogProcess::new)
+}
+
 /// Show a confirmation dialog by spawning the session-dialog binary
 ///
 /// This spawns the dialog binary with dropped privileges (caller's UID/GID)
@@ -162,37 +269,8 @@ pub fn show_dialog(
     gid: u32,
     env: &HashMap<String, String>,
 ) -> DialogResult {
-    // Find session-dialog binary
-    let dialog_bin = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("session-dialog")))
-        .filter(|p| p.exists())
-        .unwrap_or_else(|| PathBuf::from("/usr/bin/session-dialog"));
-
-    // Encode config as base64 msgpack
-    let config_bytes = config.to_bytes();
-    let config_b64 = base64_encode(&config_bytes);
-
-    // Spawn dialog with dropped privileges
-    let result = Command::new(&dialog_bin)
-        .arg("--config")
-        .arg(&config_b64)
-        .uid(uid)
-        .gid(gid)
-        .envs(
-            WAYLAND_ENV_VARS
-                .iter()
-                .filter_map(|&key| env.get(key).map(|val| (key, val))),
-        )
-        .status();
-
-    match result {
-        Ok(status) => match status.code() {
-            Some(0) => DialogResult::Confirmed,
-            Some(1) => DialogResult::Denied,
-            Some(2) => DialogResult::Timeout,
-            _ => DialogResult::Error,
-        },
+    match spawn_dialog(config, uid, gid, env, None) {
+        Ok(mut dialog) => dialog.wait(),
         Err(_) => DialogResult::Error,
     }
 }
@@ -361,11 +439,21 @@ mod tests {
     }
 
     #[test]
+    fn dialog_process_cancellation_kills_and_reaps_child() {
+        let child = Command::new("/usr/bin/sleep").arg("30").spawn().unwrap();
+        let mut dialog = DialogProcess::new(child);
+
+        assert_eq!(dialog.cancel(), DialogResult::Cancelled);
+        assert!(dialog.child.try_wait().unwrap().is_some());
+    }
+
+    #[test]
     fn dialog_result_round_trips_through_msgpack() {
         for result in [
             DialogResult::Confirmed,
             DialogResult::Denied,
             DialogResult::Timeout,
+            DialogResult::Cancelled,
             DialogResult::Error,
         ] {
             let bytes = rmp_serde::to_vec(&result).unwrap();

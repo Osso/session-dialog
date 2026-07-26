@@ -1,6 +1,6 @@
 //! Iced session-lock dialog UI
 
-use crate::DialogConfig;
+use crate::{log_stage, DialogConfig};
 use iced::border::Radius;
 use iced::font::Weight;
 use iced::keyboard::{self, Key};
@@ -41,9 +41,11 @@ const CARD_WIDTH: f32 = 700.0;
 pub fn run(config: DialogConfig) -> i32 {
     *CONFIG.lock().unwrap() = Some(config);
 
+    log_stage("before_application_run");
     let result = application(App::new, App::update, App::view)
         .subscription(App::subscription)
         .run();
+    log_stage("ui_return");
 
     match result {
         Ok(()) => EXIT_CODE.load(Ordering::SeqCst),
@@ -74,6 +76,7 @@ impl TryInto<UnLockAction> for Message {
 
 impl App {
     fn new() -> (Self, Task<Message>) {
+        log_stage("app_new");
         (
             Self {
                 start_time: std::time::Instant::now(),

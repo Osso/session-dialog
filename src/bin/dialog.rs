@@ -3,15 +3,21 @@
 //! This binary is spawned by daemons (authd, fwd) to show session-lock dialogs.
 //! It receives configuration via --config (base64-encoded msgpack).
 
-use session_dialog::{base64_decode, run_dialog, DialogConfig};
+use session_dialog::{
+    base64_decode, initialize_stage_logging, log_stage, run_dialog, DialogConfig,
+};
 use std::env;
 
 fn main() {
+    initialize_stage_logging();
+    log_stage("binary_start");
+
     // Force Wayland backend, skip X11 fallback
     // SAFETY: Called before any threads are spawned
     unsafe { std::env::set_var("WINIT_UNIX_BACKEND", "wayland") };
 
     let config = parse_args();
+    log_stage("config_decoded");
     run_dialog(config);
 }
 
