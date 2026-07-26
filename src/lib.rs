@@ -174,6 +174,13 @@ impl DialogProcess {
             .unwrap_or(DialogResult::Error)
     }
 
+    /// Check whether the dialog process has exited without blocking.
+    pub fn try_wait(&mut self) -> Result<Option<DialogResult>, std::io::Error> {
+        self.child
+            .try_wait()
+            .map(|status| status.map(exit_status_to_result))
+    }
+
     /// Kill and reap the dialog process.
     pub fn cancel(&mut self) -> DialogResult {
         if self.child.kill().is_err() {
@@ -443,6 +450,7 @@ mod tests {
         let child = Command::new("/usr/bin/sleep").arg("30").spawn().unwrap();
         let mut dialog = DialogProcess::new(child);
 
+        assert_eq!(dialog.try_wait().unwrap(), None);
         assert_eq!(dialog.cancel(), DialogResult::Cancelled);
         assert!(dialog.child.try_wait().unwrap().is_some());
     }
