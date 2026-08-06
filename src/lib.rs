@@ -157,16 +157,26 @@ pub const WAYLAND_ENV_VARS: &[&str] = &[
 /// Running child-process dialog that can be waited on or cancelled.
 #[cfg(not(coverage))]
 pub struct DialogProcess {
-    child: Child,
+    child: Option<Child>,
 }
 
 #[cfg(not(coverage))]
 impl Drop for DialogProcess {
     fn drop(&mut self) {
-        let is_running = matches!(self.child.try_wait(), Ok(None));
-        if is_running {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+
+        match child.try_wait() {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                let _ = std::thread::Builder::new()
+                    .name("session-dialog-reaper".to_string())
+                    .spawn(move || {
+                        let _ = child.wait();
+                    });
+            }
+            Err(_) => {}
         }
     }
 }
@@ -174,12 +184,16 @@ impl Drop for DialogProcess {
 #[cfg(not(coverage))]
 impl DialogProcess {
     fn new(child: Child) -> Self {
-        Self { child }
+        Self { child: Some(child) }
     }
 
     /// Wait for the dialog process and map its exit status.
     pub fn wait(&mut self) -> DialogResult {
-        self.child
+        let Some(child) = self.child.as_mut() else {
+            return DialogResult::Error;
+        };
+
+        child
             .wait()
             .map(exit_status_to_result)
             .unwrap_or(DialogResult::Error)
@@ -187,18 +201,25 @@ impl DialogProcess {
 
     /// Check whether the dialog process has exited without blocking.
     pub fn try_wait(&mut self) -> Result<Option<DialogResult>, std::io::Error> {
-        self.child
+        let Some(child) = self.child.as_mut() else {
+            return Ok(Some(DialogResult::Error));
+        };
+
+        child
             .try_wait()
             .map(|status| status.map(exit_status_to_result))
     }
 
     /// Kill and reap the dialog process.
     pub fn cancel(&mut self) -> DialogResult {
-        if self.child.kill().is_err() {
+        let Some(child) = self.child.as_mut() else {
+            return DialogResult::Error;
+        };
+        if child.kill().is_err() {
             return DialogResult::Error;
         }
 
-        match self.child.wait() {
+        match child.wait() {
             Ok(_) => DialogResult::Cancelled,
             Err(_) => DialogResult::Error,
         }
@@ -433,6 +454,7 @@ pub fn base64_decode(s: &str) -> Result<Vec<u8>, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn privilege_config(command: &str) -> DialogConfig {
         DialogConfig {
@@ -457,20 +479,22 @@ mod tests {
     }
 
     #[test]
-    fn dropping_dialog_process_kills_and_reaps_child() {
-        let child = Command::new("/usr/bin/sleep").arg("30").spawn().unwrap();
+    fn dropping_dialog_process_preserves_and_reaps_child() {
+        let child = Command::new("/usr/bin/sleep").arg("0.2").spawn().unwrap();
         let pid = child.id();
+        let process_path = PathBuf::from(format!("/proc/{pid}"));
 
         drop(DialogProcess::new(child));
 
-        let process_path = PathBuf::from(format!("/proc/{pid}"));
-        let process_survived = process_path.exists();
-        if process_survived {
-            let _ = Command::new("/usr/bin/kill")
-                .args(["-KILL", &pid.to_string()])
-                .status();
+        assert!(
+            process_path.exists(),
+            "dialog child {pid} was killed on drop"
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while process_path.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(!process_survived, "dialog child {pid} survived handle drop");
+        assert!(!process_path.exists(), "dialog child {pid} was not reaped");
     }
 
     #[test]
@@ -480,7 +504,7 @@ mod tests {
 
         assert_eq!(dialog.try_wait().unwrap(), None);
         assert_eq!(dialog.cancel(), DialogResult::Cancelled);
-        assert!(dialog.child.try_wait().unwrap().is_some());
+        assert!(dialog.child.as_mut().unwrap().try_wait().unwrap().is_some());
     }
 
     #[test]

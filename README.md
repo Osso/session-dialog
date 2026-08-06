@@ -57,14 +57,17 @@ loop {
     // Poll or await the caller's cancellation condition here.
 }
 
-// On caller disconnect:
+// On a hard watchdog, after the caller has arranged lock recovery:
 let result = process.cancel();
 assert_eq!(result, DialogResult::Cancelled);
 ```
 
 `DialogProcess::wait` blocks and maps exit codes to `DialogResult`. `try_wait`
-checks without blocking. `cancel` kills and reaps the child; dropping a running
-`DialogProcess` does the same cleanup without returning a result.
+checks without blocking. `cancel` kills and reaps the child. Dropping a running
+`DialogProcess` does not terminate it: a background reaper waits for the child so
+its own timeout can release an acquired session lock. Callers must not use
+`cancel` for a lock-owning dialog unless they immediately recover any abandoned
+lock.
 
 `DialogResult::Cancelled` is also serializable through the existing serde-based
 result representation.
