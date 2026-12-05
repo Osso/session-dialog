@@ -17,7 +17,6 @@ iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-s
 iced_sessionlock = { git = "https://github.com/Osso/exwlshelleventloop", default-features = false, features = ["tiny-skia", "wgpu", "fira-sans"] }
 serde = { version = "1", features = ["derive"] }
 rmp-serde = "1"
-thiserror = "2"
 
 [[bin]]
 name = "session-dialog"

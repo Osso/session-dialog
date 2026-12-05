@@ -2152,7 +2152,6 @@ dependencies = [
  "iced_sessionlock",
  "rmp-serde",
  "serde",
- "thiserror 2.0.17",
 ]
 
 [[package]]
