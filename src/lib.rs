@@ -23,8 +23,21 @@
 //! let result = show_dialog(&config, 1000, 1000, &env);
 //! ```
 
+mod selection;
+#[cfg(not(coverage))]
+mod selection_process;
 #[cfg(not(coverage))]
 mod ui;
+
+pub use selection::{
+    DecisionId, DestinationStep, DestinationStepId, LabeledChoice, LifetimeId, SelectionConfig,
+    SelectionKind, SelectionResult,
+};
+#[cfg(not(coverage))]
+pub use selection_process::{
+    show_selection_dialog, show_selection_dialog_async, show_selection_dialog_inline,
+    spawn_selection_dialog, SelectionProcess,
+};
 
 use serde::{Deserialize, Serialize};
 #[cfg(not(coverage))]
@@ -262,13 +275,26 @@ pub fn spawn_dialog(
     env: &HashMap<String, String>,
     request_id: Option<&str>,
 ) -> Result<DialogProcess, std::io::Error> {
+    dialog_command(&config.to_bytes(), uid, gid, env, request_id)
+        .spawn()
+        .map(DialogProcess::new)
+}
+
+#[cfg(not(coverage))]
+fn dialog_command(
+    config_bytes: &[u8],
+    uid: u32,
+    gid: u32,
+    env: &HashMap<String, String>,
+    request_id: Option<&str>,
+) -> Command {
     let dialog_bin = std::env::current_exe()
         .ok()
         .and_then(|path| path.parent().map(|dir| dir.join("session-dialog")))
         .filter(|path| path.exists())
         .unwrap_or_else(|| PathBuf::from("/usr/bin/session-dialog"));
 
-    let config_b64 = base64_encode(&config.to_bytes());
+    let config_b64 = base64_encode(config_bytes);
     let mut command = Command::new(dialog_bin);
     command
         .arg("--config")
@@ -285,7 +311,7 @@ pub fn spawn_dialog(
         command.env(REQUEST_ID_ENV, request_id);
     }
 
-    command.spawn().map(DialogProcess::new)
+    command
 }
 
 /// Show a confirmation dialog by spawning the session-dialog binary
@@ -320,8 +346,43 @@ pub fn show_dialog(
 /// It exits with code 0 (confirmed), 1 (denied), 2 (timeout), or 3 (error).
 #[cfg(not(coverage))]
 pub fn run_dialog(config: DialogConfig) -> ! {
-    let exit_code = ui::run(config);
-    std::process::exit(exit_code);
+    let result = ui::run(config);
+    let code = match result {
+        DialogResult::Confirmed => 0,
+        DialogResult::Denied => 1,
+        DialogResult::Timeout => 2,
+        DialogResult::Error | DialogResult::Cancelled => 3,
+    };
+    std::process::exit(code);
+}
+
+#[cfg(not(coverage))]
+enum WireConfig {
+    Confirmation(DialogConfig),
+    Selection(SelectionConfig),
+}
+
+#[cfg(not(coverage))]
+fn decode_wire_config(bytes: &[u8]) -> Result<WireConfig, rmp_serde::decode::Error> {
+    // The kind tags are disjoint. Preserve the exact legacy configuration encoding.
+    if let Ok(config) = DialogConfig::from_bytes(bytes) {
+        return Ok(WireConfig::Confirmation(config));
+    }
+    SelectionConfig::from_bytes(bytes).map(WireConfig::Selection)
+}
+
+/// Decode and run either wire configuration. Used by the dialog executable.
+#[cfg(not(coverage))]
+pub fn run_dialog_bytes(bytes: &[u8]) -> ! {
+    let config = decode_wire_config(bytes).unwrap_or_else(|error| {
+        eprintln!("session-dialog: failed to parse config: {error}");
+        std::process::exit(3);
+    });
+    log_stage("config_decoded");
+    match config {
+        WireConfig::Confirmation(config) => run_dialog(config),
+        WireConfig::Selection(config) => selection_process::run_selection_dialog(config),
+    }
 }
 
 /// Show the dialog inline without forking
@@ -343,23 +404,18 @@ pub fn show_dialog_inline(
     config: DialogConfig,
     env: &std::collections::HashMap<String, String>,
 ) -> DialogResult {
-    // Force Wayland backend, skip X11 fallback
-    // SAFETY: We're single-threaded at this point or the caller ensures thread safety
-    unsafe { std::env::set_var("WINIT_UNIX_BACKEND", "wayland") };
+    set_wayland_environment(env);
+    ui::run(config)
+}
 
-    // Set Wayland env vars
+#[cfg(not(coverage))]
+fn set_wayland_environment(env: &HashMap<String, String>) {
+    // Force Wayland backend, skip X11 fallback
+    std::env::set_var("WINIT_UNIX_BACKEND", "wayland");
     for key in WAYLAND_ENV_VARS {
         if let Some(val) = env.get(*key) {
-            unsafe { std::env::set_var(key, val) };
+            std::env::set_var(key, val);
         }
-    }
-
-    let exit_code = ui::run(config);
-    match exit_code {
-        0 => DialogResult::Confirmed,
-        1 => DialogResult::Denied,
-        2 => DialogResult::Timeout,
-        _ => DialogResult::Error,
     }
 }
 
@@ -568,6 +624,29 @@ mod tests {
         assert_eq!(decoded.subtitle(), original.subtitle());
         assert_eq!(decoded.detail(), original.detail());
         assert_eq!(decoded.timeout_secs, original.timeout_secs);
+    }
+
+    #[test]
+    fn new_binary_dispatch_accepts_legacy_and_selection_kind_tags() {
+        // Legacy MessagePack encoding of PrivilegeEscalation { command: "id" }, timeout 30.
+        let old_bytes = b"\x92\x81\xb3PrivilegeEscalation\x91\xa2id\x1e";
+        let legacy = privilege_config("id");
+        assert_eq!(legacy.to_bytes(), old_bytes);
+        let WireConfig::Confirmation(decoded) = decode_wire_config(old_bytes).unwrap() else {
+            panic!("legacy config was not dispatched as confirmation");
+        };
+        assert_eq!(decoded.detail(), "id");
+        assert_eq!(decoded.timeout_secs, Some(30));
+        for config in [
+            selection::tests::choice_config(),
+            selection::tests::picker_config(),
+        ] {
+            let WireConfig::Selection(decoded) = decode_wire_config(&config.to_bytes()).unwrap()
+            else {
+                panic!("selection config was not dispatched as selection");
+            };
+            assert_eq!(decoded, config);
+        }
     }
 
     #[test]

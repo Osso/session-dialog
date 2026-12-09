@@ -9,6 +9,7 @@ Wayland session-lock confirmation dialogs using iced.
 
 - Session-lock based dialogs (locks screen during confirmation)
 - Privilege escalation, network, and generic confirmation prompts
+- Typed decision and network scope/lifetime selection prompts
 - Configurable timeout support
 - Blocking, inline-thread, and cancellable child-process APIs
 - MessagePack configuration encoding for the `session-dialog` binary
@@ -39,6 +40,87 @@ match result {
 
 `show_dialog` blocks until the child exits. `show_dialog_async` runs the inline UI
 in a thread and returns a `JoinHandle`; it cannot be externally cancelled.
+
+## Typed selection prompts
+
+The selection API is separate from the legacy confirmation API. Existing
+`DialogKind`, `DialogConfig`, `DialogResult` and function signatures are unchanged.
+
+```rust
+use session_dialog::{DecisionId, LabeledChoice, SelectionConfig, SelectionKind, SelectionResult};
+use std::collections::HashMap;
+
+let config = SelectionConfig {
+    kind: SelectionKind::Choice {
+        title: "Access request".into(),
+        message: "An application requests access".into(),
+        detail: "read this file".into(),
+        decisions: vec![
+            LabeledChoice { id: DecisionId(10), label: "Allow once".into() },
+            LabeledChoice { id: DecisionId(20), label: "Allow for this Pi session".into() },
+            LabeledChoice { id: DecisionId(30), label: "Deny".into() },
+        ],
+        deny: DecisionId(30),
+    },
+    timeout_secs: Some(30),
+};
+let env = HashMap::new();
+let result = session_dialog::show_selection_dialog(&config, 1000, 1000, &env);
+match result {
+    SelectionResult::Choice { decision_id: DecisionId(10) } => println!("Allow once"),
+    SelectionResult::Choice { decision_id: DecisionId(20) } => println!("Allow for this session"),
+    _ => println!("Do not grant access"),
+}
+```
+
+The deny decision is selected initially. Arrow keys or number keys 1–9 change
+selection; Enter returns its `DecisionId`. Escape returns the configured deny
+ID regardless of selection. The caller interprets the IDs, not the labels.
+
+For a network picker, use `SelectionKind::NetworkPicker` with these fields:
+
+- `process: String`, `process_path: PathBuf`, `pi_session: String`, `protocol: String`.
+- `destination_steps: Box<[DestinationStep; 4]>`, ordered from exact endpoint
+  (`<ip>:<port>`) to all ports (`<ip>:*`), local network (`<subnet>:*`), and all
+  networks. Each contains `id: DestinationStepId`, `label: String`, and
+  `value: String`. Supply the actual scope values and display labels; the
+  library does not calculate networks.
+- `lifetimes: Vec<LabeledChoice<LifetimeId>>` (for example Once, This Pi session,
+  Always), and `default_lifetime: LifetimeId`.
+
+The destination defaults to the first step. Up/Down or Tab change the active row;
+Left/Right or 1–9 change the selected option in that row. Enter returns
+`SelectionResult::Selected { destination_step_id, lifetime_id }`. Escape returns
+`SelectionResult::Denied`. Both kinds retain the countdown and return
+`SelectionResult::Timeout` on expiry. The caller must treat timeout as denial.
+Duplicate IDs or a missing deny/default ID are invalid before any lock is acquired.
+
+The selection APIs mirror the confirmation APIs:
+
+| Function | Return value |
+|---|---|
+| `show_selection_dialog(&config, uid, gid, &env)` | `SelectionResult` |
+| `spawn_selection_dialog(&config, uid, gid, &env, request_id)` | `io::Result<SelectionProcess>` |
+| `show_selection_dialog_inline(config, &env)` | `SelectionResult` |
+| `show_selection_dialog_async(config, env)` | `JoinHandle<SelectionResult>` |
+
+`SelectionProcess` supports `wait`, `try_wait` and `cancel`; the same lock
+recovery restriction applies as for `DialogProcess`.
+
+### Subprocess wire protocol
+
+Both APIs pass base64 MessagePack configuration in `--config`. Selection kinds
+have distinct tags (`Choice` and `NetworkPicker`), so older binaries reject them
+rather than presenting a legacy confirmation. Legacy configuration and result
+serialization remain unchanged, with exit codes 0 confirmed, 1 denied, 2 timeout,
+3 error, and other codes treated as error by legacy parents.
+
+Selection results use codes 1 denied, 2 timeout, 3 error, 4 typed selection,
+5 cancelled. Only code 4 carries a MessagePack `SelectionResult::Choice` or
+`SelectionResult::Selected` payload on stdout. New selection parents reject
+legacy confirmation code 0 and malformed or mismatched typed results. Legacy
+parents interpret code 4 or 5 as Error, never confirmation. Stage logs remain
+on stderr.
 
 ## Cancellable child processes
 

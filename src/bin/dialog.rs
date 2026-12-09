@@ -4,7 +4,7 @@
 //! It receives configuration via --config (base64-encoded msgpack).
 
 use session_dialog::{
-    base64_decode, initialize_stage_logging, log_stage, run_dialog, DialogConfig,
+    base64_decode, initialize_stage_logging, log_stage, run_dialog, run_dialog_bytes, DialogConfig,
 };
 use std::env;
 
@@ -13,19 +13,17 @@ fn main() {
     log_stage("binary_start");
 
     // Force Wayland backend, skip X11 fallback
-    // SAFETY: Called before any threads are spawned
-    unsafe { std::env::set_var("WINIT_UNIX_BACKEND", "wayland") };
-
-    let config = parse_args();
-    log_stage("config_decoded");
-    run_dialog(config);
+    std::env::set_var("WINIT_UNIX_BACKEND", "wayland");
+    run_from_args();
 }
 
-fn parse_args() -> DialogConfig {
+fn run_from_args() -> ! {
     let args: Vec<String> = env::args().collect();
 
     let Some(pos) = args.iter().position(|a| a == "--config") else {
-        return legacy_config(&args);
+        let config = legacy_config(&args);
+        log_stage("config_decoded");
+        run_dialog(config);
     };
 
     let Some(config_b64) = args.get(pos + 1) else {
@@ -38,10 +36,7 @@ fn parse_args() -> DialogConfig {
         std::process::exit(3);
     });
 
-    DialogConfig::from_bytes(&bytes).unwrap_or_else(|e| {
-        eprintln!("session-dialog: failed to parse config: {}", e);
-        std::process::exit(3);
-    })
+    run_dialog_bytes(&bytes)
 }
 
 fn legacy_config(args: &[String]) -> DialogConfig {
